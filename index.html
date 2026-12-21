@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Курс</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Курс">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<style>
+:root{--bg:#f2f2f7;--card:#fff;--text:#111;--muted:#6b7280;--accent:#0a84ff;--warn:#b45309}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--text:#f5f5f7;--muted:#9ca3af;--accent:#4da3ff;--warn:#fbbf24}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+body{padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));min-height:100vh;min-height:100dvh}
+.top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 2px 10px}
+.status{font-size:13px;color:var(--muted);line-height:1.3;min-width:0}
+.status.warn{color:var(--warn)}
+.btns{display:flex;gap:8px;flex:none}
+.btn{border:0;background:var(--card);color:var(--accent);font-size:15px;padding:8px 12px;border-radius:10px;font-family:inherit}
+.btn:active{opacity:.6}
+.row{display:flex;align-items:center;gap:6px;background:var(--card);border-radius:14px;padding:10px 6px 10px 10px;margin-bottom:8px;border:2px solid transparent}
+.row.active{border-color:var(--accent)}
+.cur{position:relative;flex:none;width:92px;height:46px;border-radius:10px;background:var(--bg);display:flex;align-items:center;justify-content:center;font-weight:600;font-size:17px;white-space:nowrap}
+.cur select{position:absolute;left:0;top:0;width:100%;height:100%;opacity:0;font-size:16px}
+.amt{flex:1;min-width:0;border:0;background:transparent;color:var(--text);font-family:inherit;font-size:26px;font-weight:600;text-align:right;padding:6px 4px;outline:none;font-variant-numeric:tabular-nums}
+.amt::placeholder{color:var(--muted);opacity:.6}
+.up,.sp{flex:none;width:34px;height:46px}
+.up{border:0;background:transparent;color:var(--muted);font-size:20px;font-family:inherit}
+.up:active{color:var(--accent)}
+.foot{font-size:12px;color:var(--muted);text-align:center;padding:10px 6px}
+.foot a{color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="status" id="status">Загрузка…</div>
+  <div class="btns">
+    <button class="btn" id="clear" type="button">Сброс</button>
+    <button class="btn" id="refresh" type="button">Обновить</button>
+  </div>
+</div>
+<div id="rows"></div>
+<div class="foot">Курсы: <a href="https://www.exchangerate-api.com" target="_blank" rel="noopener">Rates By Exchange Rate API</a>. Ориентировочные, обновляются раз в сутки.</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var KEY_RATES = 'fx.rates.v1';
+  var KEY_SET = 'fx.settings.v1';
+  var ROWS = 6;
+  var DEFAULT_CODES = ['IDR', 'RUB', 'USD', 'THB', 'EUR', 'CNY'];
+  var COMMON = ['USD', 'EUR', 'RUB', 'IDR', 'THB', 'CNY', 'GBP', 'JPY', 'AUD', 'SGD', 'MYR', 'VND',
+    'INR', 'AED', 'TRY', 'KRW', 'CHF', 'CAD', 'UAH', 'KZT', 'GEL', 'AMD', 'BYN', 'HKD', 'PHP', 'LKR'];
+  var DEC = { IDR: 0, JPY: 0, KRW: 0, VND: 0, CLP: 0, UGX: 0, PYG: 0 };
+  var MAX_AGE_MS = 3 * 3600 * 1000;      // раньше этого срока автообновление не запускается
+  var STALE_MS = 3 * 24 * 3600 * 1000;   // после этого срока показываем предупреждение
+
+  function $(id) { return document.getElementById(id); }
+  function load(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
+  function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } }
+
+  // ---------- состояние ----------
+  var st = load(KEY_SET) || {};
+  var codes = (Array.isArray(st.codes) && st.codes.length === ROWS) ? st.codes.slice() : DEFAULT_CODES.slice();
+  var active = (typeof st.active === 'number' && st.active >= 0 && st.active < ROWS) ? st.active : 0;
+  var amount = (typeof st.amount === 'number' && isFinite(st.amount)) ? st.amount : null;
+  var cache = load(KEY_RATES);           // { rates, asof, dateOnly, source, stamp }
+  if (cache && (!cache.rates || !cache.rates.USD)) cache = null;
+  var net = 'idle';                      // idle | loading | ok | fail
+  var busy = false, lastTry = 0;
+
+  function persist() { save(KEY_SET, { codes: codes, active: active, amount: amount }); }
+
+  // ---------- вспомогательное ----------
+  var dn = null;
+  try { dn = new Intl.DisplayNames(['ru'], { type: 'currency', fallback: 'none' }); } catch (e) { }
+  function nameOf(c) {
+    try { var n = dn ? dn.of(c) : undefined; if (n && n !== c) return n.charAt(0).toUpperCase() + n.slice(1); } catch (e) { }
+    return undefined;
+  }
+  function flag(code) {
+    if (!/^[A-Z]{3}$/.test(code) || code.charAt(0) === 'X') return '';
+    try {
+      return String.fromCodePoint(0x1F1E6 + code.charCodeAt(0) - 65, 0x1F1E6 + code.charCodeAt(1) - 65);
+    } catch (e) { return ''; }
+  }
+  var nfCache = {};
+  function fmt(v, code) {
+    if (v === null || v === undefined || !isFinite(v)) return '—';
+    var a = Math.abs(v), d;
+    if (a === 0) d = 0;
+    else if (a >= 1 && DEC[code] !== undefined) d = DEC[code];
+    else if (a >= 1) d = 2;
+    else if (a >= 0.01) d = 4;
+    else d = 6;
+    var min = (a >= 1 && d === 2) ? 2 : 0;
+    var key = min + '-' + d;
+    if (!nfCache[key]) nfCache[key] = new Intl.NumberFormat('ru-RU', { minimumFractionDigits: min, maximumFractionDigits: d });
+    return nfCache[key].format(v);
+  }
+  function parse(s) {
+    s = String(s).replace(/[\s\u00A0\u202F]/g, '').replace(',', '.');
+    if (s === '' || s === '.') return null;
+    var n = Number(s);
+    return isFinite(n) ? n : NaN;
+  }
+  function conv(from, to, amt) {
+    var r = cache && cache.rates;
+    if (!r || !r[from] || !r[to]) return null;
+    return amt / r[from] * r[to];
+  }
+  function fmtDate(ms, dateOnly) {
+    var d = new Date(ms);
+    try {
+      return dateOnly
+        ? d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', timeZone: 'UTC' })
+        : d.toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    } catch (e) { return d.toISOString().slice(0, 16); }
+  }
+
+  // ---------- интерфейс ----------
+  var els = [];
+  function currencyList() {
+    var set = {};
+    (cache ? Object.keys(cache.rates) : DEFAULT_CODES).forEach(function (c) { set[c] = 1; });
+    codes.forEach(function (c) { set[c] = 1; });
+    var list = Object.keys(set).filter(function (c) {
+      return !dn || nameOf(c) !== undefined || codes.indexOf(c) >= 0;
+    });
+    list.sort(function (a, b) {
+      var ia = COMMON.indexOf(a), ib = COMMON.indexOf(b);
+      if (ia >= 0 && ib >= 0) return ia - ib;
+      if (ia >= 0) return -1;
+      if (ib >= 0) return 1;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    return list;
+  }
+  function fillOptions() {
+    var list = currencyList();
+    els.forEach(function (e) {
+      e.sel.innerHTML = '';
+      list.forEach(function (c) {
+        var o = document.createElement('option');
+        o.value = c;
+        o.textContent = c + ' — ' + (nameOf(c) || c);
+        e.sel.appendChild(o);
+      });
+    });
+  }
+  function swapUp(i) {
+    var t = codes[i]; codes[i] = codes[i - 1]; codes[i - 1] = t;
+    if (active === i) active = i - 1; else if (active === i - 1) active = i;
+    persist(); render();
+  }
+  function build() {
+    var host = $('rows');
+    host.innerHTML = '';
+    els = [];
+    for (var i = 0; i < ROWS; i++) {
+      (function (i) {
+        var row = document.createElement('div'); row.className = 'row';
+        var cur = document.createElement('div'); cur.className = 'cur';
+        var lbl = document.createElement('span'); cur.appendChild(lbl);
+        var sel = document.createElement('select'); sel.setAttribute('aria-label', 'Валюта'); cur.appendChild(sel);
+        var inp = document.createElement('input');
+        inp.className = 'amt'; inp.type = 'text'; inp.placeholder = '0';
+        inp.setAttribute('inputmode', 'decimal');
+        inp.setAttribute('autocomplete', 'off');
+        inp.setAttribute('enterkeyhint', 'done');
+        row.appendChild(cur); row.appendChild(inp);
+        if (i > 0) {
+          var up = document.createElement('button');
+          up.type = 'button'; up.className = 'up'; up.textContent = '↑';
+          up.setAttribute('aria-label', 'Поднять выше');
+          up.addEventListener('click', function () { swapUp(i); });
+          row.appendChild(up);
+        } else {
+          var sp = document.createElement('span'); sp.className = 'sp'; row.appendChild(sp);
+        }
+        var fresh = false;
+        inp.addEventListener('focus', function () {
+          // Выделяем всё сразу и ещё раз через таймер (Safari на iPhone иногда сбрасывает выделение после фокуса),
+          // но повторно только если пользователь ещё ничего не ввёл.
+          fresh = true;
+          try { inp.select(); } catch (e) { }
+          setTimeout(function () { if (fresh) { try { inp.setSelectionRange(0, 9999); } catch (e) { } } }, 0);
+        });
+        inp.addEventListener('input', function () {
+          fresh = false;
+          var n = parse(inp.value);
+          if (Number.isNaN(n)) return;
+          active = i; amount = n; persist(); render(i);
+        });
+        inp.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') inp.blur(); });
+        inp.addEventListener('blur', function () { render(); });
+        sel.addEventListener('change', function () {
+          codes[i] = sel.value; persist(); render();
+        });
+        host.appendChild(row);
+        els.push({ row: row, lbl: lbl, sel: sel, inp: inp });
+      })(i);
+    }
+    fillOptions();
+  }
+  function render(skip) {
+    for (var i = 0; i < ROWS; i++) {
+      var e = els[i], code = codes[i];
+      var f = flag(code);
+      e.lbl.textContent = (f ? f + ' ' : '') + code + ' ▾';
+      if (e.sel.value !== code) e.sel.value = code;
+      e.row.classList.toggle('active', i === active);
+      if (i === skip) continue;
+      if (i === active && document.activeElement === e.inp) continue;
+      if (amount === null) { e.inp.value = ''; continue; }
+      var v = (i === active) ? amount : conv(codes[active], code, amount);
+      e.inp.value = fmt(v, code);
+    }
+  }
+  function setStatus() {
+    var el = $('status');
+    el.className = 'status';
+    var t;
+    if (!cache) {
+      if (net === 'loading') t = 'Загружаю курсы…';
+      else { t = 'Курсов пока нет. Подключитесь к интернету, это нужно один раз.'; el.className += ' warn'; }
+    } else {
+      t = 'Курс на ' + (cache.asof ? fmtDate(cache.asof, cache.dateOnly) : '—') + ' · ' + cache.source;
+      if (net === 'loading') t += ' · обновляю…';
+      else if (net === 'fail') { t += ' · нет связи, использую сохранённый курс'; el.className += ' warn'; }
+      else if (net === 'ok') t += ' · обновлено';
+      if (net !== 'ok' && Date.now() - cache.stamp > STALE_MS) { t += ' · курс устарел'; el.className += ' warn'; }
+    }
+    el.textContent = t;
+  }
+
+  // ---------- загрузка курсов ----------
+  function getJSON(url, ms) {
+    var ctrl = ('AbortController' in window) ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, ms);
+    return fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
+      clearTimeout(timer);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }, function (err) { clearTimeout(timer); throw err; });
+  }
+  function parseFawaz(d) {
+    if (!d || !d.usd) throw new Error('bad format');
+    var r = {};
+    Object.keys(d.usd).forEach(function (k) { r[k.toUpperCase()] = d.usd[k]; });
+    return { rates: r, asof: Date.parse((d.date || '') + 'T00:00:00Z') || 0, dateOnly: true };
+  }
+  var SOURCES = [
+    {
+      name: 'ExchangeRate-API', url: 'https://open.er-api.com/v6/latest/USD',
+      parse: function (d) {
+        if (!d || d.result !== 'success' || !d.rates) throw new Error('bad format');
+        return { rates: d.rates, asof: (d.time_last_update_unix || 0) * 1000, dateOnly: false };
+      }
+    },
+    { name: 'currency-api (jsDelivr)', url: 'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json', parse: parseFawaz },
+    { name: 'currency-api (Cloudflare)', url: 'https://latest.currency-api.pages.dev/v1/currencies/usd.min.json', parse: parseFawaz }
+  ];
+  function fetchRates() {
+    var i = 0;
+    function next() {
+      if (i >= SOURCES.length) return Promise.reject(new Error('all sources failed'));
+      var s = SOURCES[i++];
+      return getJSON(s.url, 8000).then(s.parse).then(function (p) {
+        var clean = {}, n = 0;
+        Object.keys(p.rates).forEach(function (k) {
+          var v = Number(p.rates[k]);
+          if (/^[A-Z]{3}$/.test(k) && isFinite(v) && v > 0) { clean[k] = v; n++; }
+        });
+        if (!clean.USD || n < 20) throw new Error('too few rates');
+        return { rates: clean, asof: p.asof, dateOnly: p.dateOnly, source: s.name, stamp: Date.now() };
+      }).catch(next);
+    }
+    return next();
+  }
+  function refresh(manual) {
+    if (busy) return;
+    var now = Date.now();
+    if (manual) { if (now - lastTry < 10000) return; }
+    else if (cache && now - cache.stamp < MAX_AGE_MS) return;
+    lastTry = now; busy = true; net = 'loading'; setStatus();
+    fetchRates().then(function (c) {
+      cache = c; save(KEY_RATES, c); net = 'ok';
+      fillOptions(); render();
+    }).catch(function () {
+      net = 'fail';
+    }).then(function () { busy = false; setStatus(); });
+  }
+
+  // ---------- запуск ----------
+  build();
+  render();
+  setStatus();
+  $('refresh').addEventListener('click', function () { refresh(true); });
+  $('clear').addEventListener('click', function () { amount = null; persist(); render(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(false); });
+  window.addEventListener('online', function () { refresh(false); });
+  refresh(false);
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('sw.js').catch(function () { });
+    });
+  }
+})();
+</script>
+</body>
+</html>
